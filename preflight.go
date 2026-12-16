@@ -137,6 +137,29 @@ func iortHasSMMU(raw []byte) bool {
 	return foundSMMU
 }
 
+// isACPITableName reports whether name matches an ACPI table signature exposed
+// under /sys/firmware/acpi/tables: either the bare 4-char signature or a
+// numbered instance (<sig>1 .. <sig>999) created by Linux drivers/acpi/sysfs.c
+// when multiple tables share a signature.
+func isACPITableName(name, sig string) bool {
+	rest, ok := strings.CutPrefix(name, sig)
+	if !ok {
+		return false
+	}
+	if rest == "" {
+		return true
+	}
+	if len(rest) > 3 || rest[0] == '0' {
+		return false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func hasIOMMUHW(c *Config) (bool, error) {
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
 	if entries, err := os.ReadDir(groupsDir); err == nil {
@@ -146,21 +169,44 @@ func hasIOMMUHW(c *Config) (bool, error) {
 			}
 		}
 	}
+	if c.Arch != ArchX86_64 && c.Arch != ArchAArch64 {
+		return false, nil
+	}
+	tablesDir := filepath.Join(c.SysDir, "firmware", "acpi", "tables")
+	entries, err := os.ReadDir(tablesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			return false, fmt.Errorf("cannot read %s to verify hardware IOMMU; run as root", tablesDir)
+		}
+		return false, nil
+	}
 	switch c.Arch {
 	case ArchX86_64:
-		for _, table := range []string{"DMAR", "IVRS"} {
-			if _, err := os.Stat(filepath.Join(c.SysDir, "firmware", "acpi", "tables", table)); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && (isACPITableName(e.Name(), "DMAR") || isACPITableName(e.Name(), "IVRS")) {
 				return true, nil
 			}
 		}
 	case ArchAArch64:
-		iortPath := filepath.Join(c.SysDir, "firmware", "acpi", "tables", "IORT")
-		raw, err := readSystemFile(iortPath)
-		if err == nil {
-			return iortHasSMMU(raw), nil
+		var permErr error
+		for _, e := range entries {
+			if e.IsDir() || !isACPITableName(e.Name(), "IORT") {
+				continue
+			}
+			iortPath := filepath.Join(tablesDir, e.Name())
+			raw, readErr := readSystemFile(iortPath)
+			if readErr == nil {
+				if iortHasSMMU(raw) {
+					return true, nil
+				}
+				continue
+			}
+			if errors.Is(readErr, os.ErrPermission) && permErr == nil {
+				permErr = fmt.Errorf("cannot read %s to verify ARM SMMU; run as root", iortPath)
+			}
 		}
-		if errors.Is(err, os.ErrPermission) {
-			return false, fmt.Errorf("cannot read %s to verify ARM SMMU; run as root", iortPath)
+		if permErr != nil {
+			return false, permErr
 		}
 	}
 	return false, nil

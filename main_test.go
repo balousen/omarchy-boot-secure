@@ -2530,7 +2530,7 @@ func TestCheckHardware(t *testing.T) {
 	})
 
 	t.Run("x86_acpi_dmar_and_ivrs_pass_without_iommu_groups", func(t *testing.T) {
-		for _, table := range []string{"DMAR", "IVRS"} {
+		for _, table := range []string{"DMAR", "DMAR1", "DMAR2", "IVRS", "IVRS1"} {
 			t.Run(table, func(t *testing.T) {
 				h := newTestHarness(t)
 				h.cfg.Euid = func() int { return 1000 }
@@ -2546,6 +2546,44 @@ func TestCheckHardware(t *testing.T) {
 				}
 			})
 		}
+		for _, bogus := range []string{"DMAR0", "DMAR1000", "DMARX", "IVRS.bak"} {
+			t.Run("reject_"+bogus, func(t *testing.T) {
+				h := newTestHarness(t)
+				h.cfg.Euid = func() int { return 1000 }
+				h.backend = "limine"
+				if err := os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", bogus), []byte{}, 0o644)
+				if rc := run([]string{"--check-hardware"}, h.cfg); rc == 0 {
+					t.Fatalf("expected --check-hardware to reject non-table %s", bogus)
+				}
+			})
+		}
+		t.Run("unreadable_tables_dir_reports_permission_error", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("root bypasses 0000 directory permissions")
+			}
+			h := newTestHarness(t)
+			h.cfg.Euid = func() int { return 1000 }
+			h.backend = "limine"
+			if err := os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")); err != nil {
+				t.Fatal(err)
+			}
+			tablesDir := filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables")
+			writeFile(t, filepath.Join(tablesDir, "DMAR1"), []byte{}, 0o400)
+			if err := os.Chmod(tablesDir, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(tablesDir, 0o755) })
+			if rc := run([]string{"--check-hardware"}, h.cfg); rc != 1 {
+				t.Fatalf("expected rc=1 for unreadable ACPI tables dir, got %d", rc)
+			}
+			got := h.stderr.String()
+			if !strings.Contains(got, "run as root") || strings.Contains(got, "not enabled in firmware") {
+				t.Fatalf("unexpected error for unreadable ACPI tables dir: %q", got)
+			}
+		})
 	})
 
 	t.Run("aarch64_acpi_iort", func(t *testing.T) {
@@ -2570,6 +2608,20 @@ func TestCheckHardware(t *testing.T) {
 			writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT"), iortWith(iortNodeSMMUV3), 0o644)
 			if rc := run([]string{"--check-hardware"}, h.cfg); rc != 0 {
 				t.Fatalf("--check-hardware failed with valid IORT SMMUv3 (rc=%d): %s", rc, h.stderr.String())
+			}
+		})
+
+		t.Run("numbered_iort_smmu_passes", func(t *testing.T) {
+			h := newTestHarness(t)
+			h.cfg.Arch = ArchAArch64
+			h.backend = "limine"
+			if err := os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT1"), iortWith(2), 0o644)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT2"), iortWith(iortNodeSMMUV3), 0o644)
+			if rc := run([]string{"--check-hardware"}, h.cfg); rc != 0 {
+				t.Fatalf("--check-hardware failed with numbered IORT1/IORT2 (rc=%d): %s", rc, h.stderr.String())
 			}
 		})
 

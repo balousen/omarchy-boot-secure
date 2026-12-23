@@ -2503,6 +2503,26 @@ func TestPreflightExtraSignatureGuidesGuardSBCTL(t *testing.T) {
 	})
 }
 
+func TestCheckHardwareZBookNeedsSleepFix(t *testing.T) {
+	for kver, want := range map[string]bool{
+		"7.3.10-5-omarchy":      false,
+		"7.3.9-7-omarchy":       false,
+		"7.3.10-6-omarchy":      true,
+		"7.3.10-10-omarchy":     true,
+		"7.4.0-1-omarchy-eevdf": true,
+		"7.4.1-arch1-1":         false,
+		"6.18.66-1-lts":         false,
+		"":                      false,
+	} {
+		h := newTestHarness(t)
+		h.cfg.KernelRelease = func() string { return kver }
+		writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("HP ZBook Ultra G3a 16 inch Mobile Workstation PC\n"), 0o644)
+		if got := run([]string{"--check-hardware"}, h.cfg) == 0; got != want {
+			t.Errorf("kernel %q: supported = %v, want %v: %s", kver, got, want, h.stderr.String())
+		}
+	}
+}
+
 func TestCheckHardware(t *testing.T) {
 	t.Run("limine_non_root_passes_without_systemd_boot_artifacts", func(t *testing.T) {
 		h := newTestHarness(t)

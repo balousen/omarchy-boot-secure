@@ -229,6 +229,17 @@ func isZBookUltra(c *Config) bool {
 		dmiContains(c, "product_family", "ZBook Ultra G3a 16")
 }
 
+// zbookSleepFixed reports whether kver, a uname -r, is an Omarchy kernel new
+// enough to wake the ZBook Ultra G3a 16 without IOMMU passthrough. Older ones
+// freeze for 80 seconds on every wake once Secure Boot turns passthrough off.
+func zbookSleepFixed(kver string) bool {
+	var v [4]int
+	if n, _ := fmt.Sscanf(kver, "%d.%d.%d-%d", &v[0], &v[1], &v[2], &v[3]); n != len(v) || !strings.Contains(kver, "-omarchy") {
+		return false
+	}
+	return slices.Compare(v[:], []int{7, 3, 10, 6}) >= 0
+}
+
 func isAppleMac(c *Config) bool {
 	if dmiContains(c, "sys_vendor", "apple") {
 		return true
@@ -450,8 +461,8 @@ func hardwareProblems(c *Config) []string {
 	if isAppleMac(c) {
 		problems = append(problems, "Intel and T2 Macs are not supported for Omarchy Secure Boot.")
 	}
-	if isZBookUltra(c) {
-		problems = append(problems, "HP ZBook Ultra G3a 16 requires IOMMU passthrough and is not supported for Omarchy Secure Boot.")
+	if isZBookUltra(c) && !zbookSleepFixed(c.KernelRelease()) {
+		problems = append(problems, "HP ZBook Ultra G3a 16 needs linux-omarchy 7.3.10-6 or newer running to wake from sleep under Secure Boot. Update Omarchy and reboot first.")
 	}
 	if isSteamDeck(c) {
 		problems = append(problems, "Steam Deck has no standard firmware Secure Boot toggle and is not supported.")

@@ -231,6 +231,7 @@ func newTestHarness(t *testing.T) *testHarness {
 	writeFile(t, filepath.Join(c.SysDir, "class", "dmi", "id", "product_name"), []byte("XPS 16 9640\n"), 0o644)
 
 	// Kernel runtime state for status checks
+	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "tpm0", "binary_bios_measurements"), buildDBAuthorityEventLog(t, ca.der), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "lockdown"), []byte("none [integrity] confidentiality\n"), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "lsm"), []byte("landlock,lockdown,yama,integrity,bpf\n"), 0o644)
 	writeFile(t, filepath.Join(c.SysDir, "kernel", "btf", "vmlinux"), []byte("btf-data"), 0o644)
@@ -638,9 +639,13 @@ func TestPreflightChecks(t *testing.T) {
 			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("Galileo\n"), 0o644)
 		}, "Steam Deck"},
 		{"no_tpm", func(h *testHarness) { _ = os.Remove(filepath.Join(h.cfg.DevDir, "tpmrm0")) }, "No TPM 2.0"},
-		{"tpm_missing_sha256_bank", func(h *testHarness) {
+		{"tpm_missing_pcr_bank", func(h *testHarness) {
 			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
-		}, "SHA-256 PCR bank"},
+		}, "no active SHA-256 or SHA-1 PCR bank"},
+		{"tpm_sha1_file_not_dir", func(h *testHarness) {
+			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha1"), []byte{}, 0o644)
+		}, "no active SHA-256 or SHA-1 PCR bank"},
 		{"no_iommu", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")) }, "IOMMU"},
 		{"missing_efibootmgr", func(h *testHarness) { h.missingBin["efibootmgr"] = true }, "\nInstall or reinstall missing packages with: sudo pacman -S efibootmgr\n"},
 		{"kernel_extra_sig", func(h *testHarness) {
@@ -685,6 +690,17 @@ func TestPreflightChecks(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("tpm_sha1_only_bank_passes", func(t *testing.T) {
+		h := newTestHarness(t)
+		tpmDir := filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0")
+		if err := os.Rename(filepath.Join(tpmDir, "pcr-sha256"), filepath.Join(tpmDir, "pcr-sha1")); err != nil {
+			t.Fatal(err)
+		}
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("expected --check pass with SHA-1-only TPM 2.0 PCR bank, rc=%d stderr=%s", rc, h.stderr.String())
+		}
+	})
 }
 
 func TestDKMSIgnoresOriginalModuleBackupDir(t *testing.T) {
@@ -1279,29 +1295,30 @@ func TestDisableSafetyGuards(t *testing.T) {
 	})
 }
 
-func TestStatusAll14Checks(t *testing.T) {
-	makePassingStatus := func(t *testing.T) *testHarness {
-		t.Helper()
-		h := newTestHarness(t)
-		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
-		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
-		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
-		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
-		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\n"), 0o755)
-		if _, err := installSBCTLPostGuard(h.cfg); err != nil {
-			t.Fatal(err)
-		}
-		return h
+func makePassingStatus(t *testing.T) *testHarness {
+	t.Helper()
+	h := newTestHarness(t)
+	writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+	writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\n"), 0o755)
+	if _, err := installSBCTLPostGuard(h.cfg); err != nil {
+		t.Fatal(err)
 	}
+	return h
+}
 
-	t.Run("all_14_pass", func(t *testing.T) {
+func TestStatusAll15Checks(t *testing.T) {
+
+	t.Run("all_15_pass", func(t *testing.T) {
 		h := makePassingStatus(t)
 		if rc := run([]string{"status"}, h.cfg); rc != 0 {
 			t.Fatalf("expected status 0, got %d:\n%s", rc, h.stdout.String())
 		}
 		lines := strings.Split(strings.TrimSpace(h.stdout.String()), "\n")
-		if len(lines) != 14 {
-			t.Fatalf("expected 14 status lines, got %d:\n%s", len(lines), h.stdout.String())
+		if len(lines) != 15 {
+			t.Fatalf("expected 15 status lines, got %d:\n%s", len(lines), h.stdout.String())
 		}
 		for _, line := range lines {
 			if !strings.HasPrefix(line, "PASS  ") {
@@ -1354,6 +1371,33 @@ func TestStatusAll14Checks(t *testing.T) {
 		}
 		if !strings.Contains(h.stdout.String(), "PASS  IOMMU                  1/2 DMA groups (1 identity)") {
 			t.Fatalf("unexpected IOMMU line:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("tpm_sha1_only_bank_passes", func(t *testing.T) {
+		h := makePassingStatus(t)
+		tpmDir := filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0")
+		if err := os.Rename(filepath.Join(tpmDir, "pcr-sha256"), filepath.Join(tpmDir, "pcr-sha1")); err != nil {
+			t.Fatal(err)
+		}
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected status pass with SHA-1-only TPM 2.0 PCR bank:\n%s", h.stdout.String())
+		}
+		if !strings.Contains(h.stdout.String(), "PASS  TPM 2.0                version=2; SHA-1 PCR bank active\n") {
+			t.Fatalf("unexpected TPM 2.0 line:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("tpm_sha256_and_sha1_banks_keep_plain_status", func(t *testing.T) {
+		h := makePassingStatus(t)
+		if err := os.MkdirAll(filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected status pass with SHA-256 + SHA-1 banks:\n%s", h.stdout.String())
+		}
+		if !strings.Contains(h.stdout.String(), "PASS  TPM 2.0                version=2\n") {
+			t.Fatalf("unexpected TPM 2.0 line:\n%s", h.stdout.String())
 		}
 	})
 
@@ -1423,9 +1467,9 @@ func TestStatusAll14Checks(t *testing.T) {
 		{"kexec_cmdline_after_double_dash", func(h *testHarness) {
 			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough=0 -- sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
 		}, "kexec disabled"},
-		{"tpm_missing_sha256_bank", func(h *testHarness) {
+		{"tpm_missing_pcr_bank", func(h *testHarness) {
 			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
-		}, "TPM 2.0"},
+		}, "TPM 2.0                version=2; no active SHA-256 or SHA-1 PCR bank"},
 		{"bpf_missing", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "security", "lsm"), []byte("lockdown,yama\n"), 0o644)
 		}, "BPF LSM + BTF"},
@@ -1825,7 +1869,7 @@ func TestAArch64Support(t *testing.T) {
 		}
 	})
 
-	t.Run("status_all_14_pass_on_aarch64", func(t *testing.T) {
+	t.Run("status_all_15_pass_on_aarch64", func(t *testing.T) {
 		h := newAArch64Harness(t, ArchAArch64)
 		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
 		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
@@ -1839,8 +1883,8 @@ func TestAArch64Support(t *testing.T) {
 			t.Fatalf("status output missing systemd-bootaa64.efi:\n%s", out)
 		}
 		lines := strings.Split(strings.TrimSpace(out), "\n")
-		if len(lines) != 14 {
-			t.Fatalf("expected 14 status lines, got %d:\n%s", len(lines), out)
+		if len(lines) != 15 {
+			t.Fatalf("expected 15 status lines, got %d:\n%s", len(lines), out)
 		}
 		for _, line := range lines {
 			if !strings.HasPrefix(line, "PASS  ") {
@@ -2004,7 +2048,7 @@ func TestSplitXBOOTLDRLayout(t *testing.T) {
 		return h, esp, boot
 	}
 
-	t.Run("status_all_14_pass_on_split_layout", func(t *testing.T) {
+	t.Run("status_all_15_pass_on_split_layout", func(t *testing.T) {
 		h, esp, boot := newSplitHarness(t)
 		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
 		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
@@ -2773,6 +2817,9 @@ func TestCheckHardware(t *testing.T) {
 			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Apple Inc.\n"), 0o644)
 		}, "Intel and T2 Macs"},
 		{"no_tpm", func(h *testHarness) { _ = os.Remove(filepath.Join(h.cfg.DevDir, "tpmrm0")) }, "No TPM 2.0"},
+		{"tpm_missing_pcr_bank", func(h *testHarness) {
+			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0", "pcr-sha256"))
+		}, "no active SHA-256 or SHA-1 PCR bank"},
 		{"no_iommu", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")) }, "IOMMU"},
 		{"dkms_status_module", func(h *testHarness) {
 			h.dkmsOut = "custom-mod/1.0, 7.3.6-6-omarchy, x86_64: built\n"
@@ -2796,6 +2843,19 @@ func TestCheckHardware(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("tpm_sha1_only_bank_passes", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.Euid = func() int { return 1000 }
+		h.backend = "limine"
+		tpmDir := filepath.Join(h.cfg.SysDir, "class", "tpm", "tpm0")
+		if err := os.Rename(filepath.Join(tpmDir, "pcr-sha256"), filepath.Join(tpmDir, "pcr-sha1")); err != nil {
+			t.Fatal(err)
+		}
+		if rc := run([]string{"--check-hardware"}, h.cfg); rc != 0 {
+			t.Fatalf("expected --check-hardware rc=0 with SHA-1-only TPM 2.0, got %d (stderr=%q)", rc, h.stderr.String())
+		}
+	})
 }
 
 func TestPreflightDKMSSwapHints(t *testing.T) {
